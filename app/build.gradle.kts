@@ -69,5 +69,5 @@ dependencies {
     ksp("androidx.room:room-compiler:$roomVersion")
 
     // WorkManager for Daily Reminders & Budget Alerts
-    implementation("androidx.work:work-runtime-ktx:2.9.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 }
