@@ -27,10 +27,10 @@ object NotificationHelper {
 
             val budgetChannel = NotificationChannel(
                 CHANNEL_BUDGET_ID,
-                "Budget & Daily Usage Reminders",
+                "Budget & Daily Balance Summary",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Daily spending wrap-up and monthly budget warnings"
+                description = "Daily 11:30 PM balance summary and monthly budget warnings"
             }
 
             manager.createNotificationChannel(smsChannel)
@@ -43,7 +43,8 @@ object NotificationHelper {
         amount: Double,
         type: String,
         merchant: String,
-        bank: String
+        bank: String,
+        autoApproved: Boolean = false
     ) {
         createChannels(context)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -59,16 +60,65 @@ object NotificationHelper {
         )
 
         val actionWord = if (type == "EXPENSE") "Debit" else "Credit"
+        val title = if (autoApproved) {
+            "Auto-Saved $actionWord: ₹${String.format("%,.2f", amount)}"
+        } else {
+            "Approve $actionWord: ₹${String.format("%,.2f", amount)}"
+        }
+        val body = if (autoApproved) {
+            "$actionWord of ₹${String.format("%,.2f", amount)} at $merchant ($bank) added automatically."
+        } else {
+            "$actionWord of ₹${String.format("%,.2f", amount)} at $merchant ($bank). Tap to approve or dismiss!"
+        }
+
         val notification = NotificationCompat.Builder(context, CHANNEL_SMS_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Auto-detected Transaction: ₹${amount.toInt()}")
-            .setContentText("$actionWord of ₹$amount at $merchant ($bank). Tap to categorize!")
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         manager.notify(System.currentTimeMillis().toInt(), notification)
+    }
+
+    fun sendDailyBalanceSummaryNotification(
+        context: Context,
+        previousDayBalance: Double,
+        currentDayBalance: Double,
+        todaySpend: Double,
+        todayIncome: Double
+    ) {
+        createChannels(context)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            1130,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val summary = "Prev Day Balance: ₹${String.format("%,.2f", previousDayBalance)}\n" +
+            "Current Balance: ₹${String.format("%,.2f", currentDayBalance)}\n" +
+            "Today Spent: ₹${String.format("%,.2f", todaySpend)} | Credited: +₹${String.format("%,.2f", todayIncome)}"
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_BUDGET_ID)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle("Daily Balance Wrap-Up (11:30 PM)")
+            .setContentText("Prev: ₹${String.format("%,.0f", previousDayBalance)} → Now: ₹${String.format("%,.0f", currentDayBalance)}")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(summary))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        manager.notify(8888, notification)
     }
 
     fun sendBudgetWarning(context: Context, category: String, spent: Double, limit: Double) {
