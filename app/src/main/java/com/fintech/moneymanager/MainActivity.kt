@@ -1988,26 +1988,25 @@ fun SettingsScreen(
                         fontSize = 12.sp
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = {
-                                val csvHeader = "Date_Time,Account,Type,Category,Mode,Amount,Note
-"
-                                val csvRows = transactions.joinToString("
-") {
-                                    "${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))},${it.bankName},${it.type},${it.category},${it.paymentMode},${it.amount},"${it.merchantOrNote.replace(""", """")}""
-                                }
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/csv"
-                                    putExtra(Intent.EXTRA_SUBJECT, "Money Manager Statement")
-                                    putExtra(Intent.EXTRA_TEXT, csvHeader + csvRows)
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "Export CSV Statement"))
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldDark, contentColor = Color.White),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Export CSV", fontWeight = FontWeight.Bold)
-                        }
+                       Button(
+                        onClick = {
+                            val csvHeader = "Date_Time,Account,Type,Category,Mode,Amount,Note\n"
+                            val csvRows = transactions.joinToString("\n") {
+                                val safeNote = it.merchantOrNote.replace("\"", "\"\"")
+                                "${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))},${it.bankName},${it.type},${it.category},${it.paymentMode},${it.amount},\"$safeNote\""
+                            }
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/csv"
+                                putExtra(Intent.EXTRA_SUBJECT, "Money Manager Statement")
+                                putExtra(Intent.EXTRA_TEXT, csvHeader + csvRows)
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "Export CSV Statement"))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldDark, contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Export CSV", fontWeight = FontWeight.Bold)
+                    }
 
                         Button(
                             onClick = {
