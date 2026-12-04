@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.fintech.moneymanager.data.AppDatabase
+import com.fintech.moneymanager.data.CategoryCatalog
 import com.fintech.moneymanager.data.TransactionEntity
 import com.fintech.moneymanager.notifications.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
@@ -23,27 +24,38 @@ class BankSmsReceiver : BroadcastReceiver() {
 
         val parsed = BankSmsParser.parse(sender, fullBody) ?: return
 
-        CoroutineScope(Dispatchers.IO).launch {
-            val db = AppDatabase.getDatabase(context)
-            val entity = TransactionEntity(
-                amount = parsed.amount,
-                type = parsed.type,
-                category = "Uncategorized",
-                paymentMode = parsed.paymentMode,
-                merchantOrNote = parsed.merchant,
-                bankName = parsed.bankName,
-                isPendingApproval = true,
-                rawSms = fullBody
-            )
-            db.appDao().insertTransaction(entity)
+        val settingsPrefs = context.getSharedPreferences("money_manager_settings", Context.MODE_PRIVATE)
+        val autoApprove = settingsPrefs.getBoolean("auto_approve_sms", false)
+        val (autoCat, autoSub) = CategoryCatalog.autoDetectCategory(fullBody, parsed.type)
 
-            NotificationHelper.sendSmsDetectedNotification(
-                context = context,
-                amount = parsed.amount,
-                type = parsed.type,
-                merchant = parsed.merchant,
-                bank = parsed.bankName
-            )
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val db = AppDatabase.getDatabase(context)
+                val entity = TransactionEntity(
+                    amount = parsed.amount,
+                    type = parsed.type,
+                    category = autoCat,
+                    subCategory = autoSub,
+                    paymentMode = parsed.paymentMode,
+                    merchantOrNote = if (autoApprove) "[$autoSub] ${parsed.merchant}" else parsed.merchant,
+                    bankName = parsed.bankName,
+                    isPendingApproval = !autoApprove,
+                    rawSms = fullBody
+                )
+                db.appDao().insertTransaction(entity)
+
+                NotificationHelper.sendSmsDetectedNotification(
+                    context = context,
+                    amount = parsed.amount,
+                    type = parsed.type,
+                    merchant = parsed.merchant,
+                    bank = parsed.bankName,
+                    autoApproved = autoApprove
+                )
+            } finally {
+                pendingResult.finish()
+            }
         }
     }
 }
