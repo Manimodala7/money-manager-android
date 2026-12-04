@@ -1,6 +1,8 @@
 package com.fintech.moneymanager.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.fintech.moneymanager.data.AppDatabase
@@ -9,9 +11,15 @@ import com.fintech.moneymanager.data.CategoryCatalog
 import com.fintech.moneymanager.data.TransactionEntity
 import com.fintech.moneymanager.notifications.NotificationHelper
 import com.fintech.moneymanager.sms.BankSmsParser
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.text.SimpleDateFormat
+import java.util.Locale
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = AppDatabase.getDatabase(application).appDao()
@@ -24,6 +32,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val budgets = dao.getAllBudgets()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (dao.getBudgetByCategory("ICICI Credit Card xx3008") == null) {
+                dao.upsertBudget(BudgetEntity("ICICI Credit Card xx3008", 15000.0))
+            }
+        }
+    }
 
     fun addTransaction(
         amount: Double,
@@ -72,7 +88,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun recordCreditCardRepayment(amount: Double, fromBankAccount: String) {
+    fun recordCreditCardRepayment(
+        amount: Double,
+        fromBankAccount: String,
+        creditCardName: String = "Credit Card xx1009"
+    ) {
         viewModelScope.launch {
             dao.insertTransaction(
                 TransactionEntity(
@@ -81,7 +101,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     category = "Self Transfer",
                     subCategory = "CC Bill Repayment",
                     paymentMode = "Bank Transfer",
-                    merchantOrNote = "Paid Credit Card xx1009 from $fromBankAccount",
+                    merchantOrNote = "Paid $creditCardName from $fromBankAccount",
                     bankName = fromBankAccount,
                     isPendingApproval = false
                 )
@@ -94,7 +114,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     subCategory = "CC Bill Repayment",
                     paymentMode = "Credit Card",
                     merchantOrNote = "Repayment from $fromBankAccount",
-                    bankName = "Credit Card xx1009",
+                    bankName = creditCardName,
                     isPendingApproval = false
                 )
             )
@@ -135,11 +155,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun simulateBankSms(rawMessage: String) {
+    fun simulateBankSms(rawMessage: String, onResult: ((String) -> Unit)? = null) {
         viewModelScope.launch {
             val parsed = BankSmsParser.parse("BANK-SMS", rawMessage)
             if (parsed != null) {
+                val settingsPrefs = getApplication<Application>()
+                    .getSharedPreferences("money_manager_settings", Context.MODE_PRIVATE)
+                val autoApprove = settingsPrefs.getBoolean("auto_approve_sms", false)
                 val (autoCat, autoSub) = CategoryCatalog.autoDetectCategory(rawMessage, parsed.type)
+
                 dao.insertTransaction(
                     TransactionEntity(
                         amount = parsed.amount,
@@ -147,9 +171,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         category = autoCat,
                         subCategory = autoSub,
                         paymentMode = parsed.paymentMode,
-                        merchantOrNote = parsed.merchant,
+                        merchantOrNote = if (autoApprove) "[$autoSub] ${parsed.merchant}" else parsed.merchant,
                         bankName = parsed.bankName,
-                        isPendingApproval = true,
+                        isPendingApproval = !autoApprove,
                         rawSms = rawMessage
                     )
                 )
@@ -158,10 +182,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     amount = parsed.amount,
                     type = parsed.type,
                     merchant = "${parsed.merchant} ($autoSub)",
-                    bank = parsed.bankName
+                    bank = parsed.bankName,
+                    autoApproved = autoApprove
                 )
+                onResult?.invoke(
+                    if (autoApprove) "Auto-saved ${parsed.type} ₹${parsed.amount} (${parsed.bankName})"
+                    else "Detected ${parsed.type} ₹${parsed.amount} (${parsed.bankName}) — Approve pop-up ready"
+                )
+            } else {
+                onResult?.invoke("Ignored! (Spam or unrecognized bank account)")
             }
         }
+    }
+
+    fun importCsvFromUri(uri: Uri, onComplete: (Int, Int) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var importedCount = 0
+            var skippedCount = 0
+
+            try {
+                val existing = dao.getApprovedTransactionsSnapshot()
+                val existingKeys = existing.map { tx ->
+                    "${tx.timestamp / 60_000L}_${tx.amount}_${tx.type}_${tx.bankName}"
+                }.toMutableSet()
+
+                val toInsert = mutableListOf<TransactionEntity>()
+                val dateFormats = listOf(
+                    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()),
+                    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()),
+                    SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.getDefault()),
+                    SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()),
+                    SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+                )
+
+                val resolver = getApplication<Application>().contentResolver
+                resolver.openInputStream(uri)?.use { inputStream ->
+                    BufferedReader(InputStreamReader(inputStream)).useLines { lines ->
+                        lines.forEachIndexed { index, rawLine ->
+                            val line = rawLine.trim()
+                            if (line.isEmpty()) return@forEachIndexed
+                            if (index == 0 && (line.startsWith("Date_Time", true) || line.startsWith("Date", true))) {
+                                return@forEachIndexed
+                            }
+
+                            val cols = parseCsvRow(line)
+                            if (cols.size < 6) return@forEachIndexed
+
+                            val dateStr = cols[0].trim()
+                            val account = cols[1].trim().ifEmpty { "Union Bank *0007" }
+                            val typeRaw = cols[2].trim().uppercase()
+                            val type = if (typeRaw == "INCOME" || typeRaw == "CREDIT") "INCOME" else "EXPENSE"
+                            val category = cols[3].trim().ifEmpty { "Food & Dining" }
+                            val mode = cols[4].trim().ifEmpty { "UPI" }
+                            val amount = cols[5].trim().replace(",", "").replace("₹", "").toDoubleOrNull()
+                                ?: return@forEachIndexed
+                            val note = cols.getOrNull(6)?.trim() ?: ""
+
+                            val timestamp = dateStr.toLongOrNull() ?: run {
+                                var parsedTime: Long? = null
+                                for (fmt in dateFormats) {
+                                    parsedTime = try {
+                                        fmt.parse(dateStr)?.time
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    if (parsedTime != null) break
+                                }
+                                parsedTime ?: System.currentTimeMillis()
+                            }
+
+                            val subCat = Regex("""^\[([^\]]+)]""").find(note)?.groupValues?.get(1) ?: "General"
+                            val dedupeKey = "${timestamp / 60_000L}_${amount}_${type}_${account}"
+
+                            if (existingKeys.contains(dedupeKey)) {
+                                skippedCount++
+                            } else {
+                                existingKeys.add(dedupeKey)
+                                toInsert.add(
+                                    TransactionEntity(
+                                        amount = amount,
+                                        type = type,
+                                        category = category,
+                                        subCategory = subCat,
+                                        paymentMode = mode,
+                                        merchantOrNote = note.ifBlank { category },
+                                        bankName = account,
+                                        timestamp = timestamp,
+                                        isPendingApproval = false
+                                    )
+                                )
+                                importedCount++
+                            }
+                        }
+                    }
+                }
+
+                if (toInsert.isNotEmpty()) {
+                    dao.insertTransactions(toInsert)
+                }
+            } catch (_: Exception) {
+            }
+
+            withContext(Dispatchers.Main) {
+                onComplete(importedCount, skippedCount)
+            }
+        }
+    }
+
+    private fun parseCsvRow(line: String): List<String> {
+        val result = mutableListOf<String>()
+        val current = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+                        current.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == ',' && !inQuotes -> {
+                    result.add(current.toString())
+                    current.clear()
+                }
+                else -> current.append(ch)
+            }
+            i++
+        }
+        result.add(current.toString())
+        return result
     }
 
     private suspend fun checkBudgetThreshold(category: String) {
