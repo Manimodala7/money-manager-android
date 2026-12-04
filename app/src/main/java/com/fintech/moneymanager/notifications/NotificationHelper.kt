@@ -105,8 +105,8 @@ object NotificationHelper {
         )
 
         val summary = "Prev Day Balance: ₹${String.format("%,.2f", previousDayBalance)}\n" +
-            "Current Balance: ₹${String.format("%,.2f", currentDayBalance)}\n" +
-            "Today Spent: ₹${String.format("%,.2f", todaySpend)} | Credited: +₹${String.format("%,.2f", todayIncome)}"
+    "Current Balance: ₹${String.format("%,.2f", currentDayBalance)}\n" +
+    "Today Spent: ₹${String.format("%,.2f", todaySpend)} | Credited: +₹${String.format("%,.2f", todayIncome)}"
 
         val notification = NotificationCompat.Builder(context, CHANNEL_BUDGET_ID)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
