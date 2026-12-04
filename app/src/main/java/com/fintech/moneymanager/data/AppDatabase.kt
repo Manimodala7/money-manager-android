@@ -52,6 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
                 dao.upsertBudget(BudgetEntity("ICICI Bank XX002", 20000.0))
                 dao.upsertBudget(BudgetEntity("Slice xx9448", 15000.0))
                 dao.upsertBudget(BudgetEntity("Credit Card xx1009", 15000.0))
+                dao.upsertBudget(BudgetEntity("ICICI Credit Card xx3008", 15000.0))
 
                 dao.upsertBudget(BudgetEntity("Food & Dining", 8000.0))
                 dao.upsertBudget(BudgetEntity("Groceries", 6000.0))
@@ -60,7 +61,6 @@ abstract class AppDatabase : RoomDatabase() {
                 dao.upsertBudget(BudgetEntity("Bills & Utilities", 10000.0))
                 dao.upsertBudget(BudgetEntity("Investments", 15000.0))
 
-                // Initialize starting balances to 0.0 (User can edit Current Balance anytime!)
                 dao.upsertAccountBalance(AccountBalanceEntity("Union Bank *0007", 0.0))
                 dao.upsertAccountBalance(AccountBalanceEntity("ICICI Bank XX002", 0.0))
                 dao.upsertAccountBalance(AccountBalanceEntity("Slice xx9448", 0.0))
