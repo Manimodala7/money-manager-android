@@ -5,7 +5,9 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -68,7 +70,8 @@ val USER_ACCOUNTS = listOf(
     "Union Bank *0007",
     "ICICI Bank XX002",
     "Slice xx9448",
-    "Credit Card xx1009"
+    "Credit Card xx1009",
+    "ICICI Credit Card xx3008"
 )
 
 val BANK_ACCOUNTS_ONLY = listOf(
@@ -76,6 +79,18 @@ val BANK_ACCOUNTS_ONLY = listOf(
     "ICICI Bank XX002",
     "Slice xx9448"
 )
+
+val CREDIT_CARDS_ONLY = listOf(
+    "Credit Card xx1009",
+    "ICICI Credit Card xx3008"
+)
+
+enum class TimeFilterMode(val label: String) {
+    DAILY("Daily"),
+    WEEKLY("Weekly"),
+    MONTHLY("Monthly"),
+    ALL("All Time")
+}
 
 object LocalMathEvaluator {
     fun evaluate(expression: String): Double? {
@@ -193,10 +208,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun scheduleDailyReminder() {
-        val workRequest = PeriodicWorkRequestBuilder<DailyReminderWorker>(24, TimeUnit.HOURS).build()
+        val now = Calendar.getInstance()
+        val target = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 30)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (before(now)) {
+                add(Calendar.DAY_OF_MONTH, 1)
+            }
+        }
+        val initialDelayMs = (target.timeInMillis - now.timeInMillis).coerceAtLeast(0L)
+
+        val workRequest = PeriodicWorkRequestBuilder<DailyReminderWorker>(24, TimeUnit.HOURS)
+            .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
+            .build()
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "daily_spending_reminder",
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             workRequest
         )
     }
@@ -411,12 +440,14 @@ fun MoneyManagerApp(
         TransactionApprovalPopupDialog(
             item = currentPending,
             pendingCount = pendingSms.size,
-            onApprove = { cat, subCat, acc, note, chosenTimestamp ->
+            onApprove = { chosenType, cat, subCat, acc, note, chosenTimestamp ->
                 val finalNote = if (note.startsWith("[")) note else "[$subCat] $note"
                 scope.launch(Dispatchers.IO) {
                     dao.updateTransaction(
                         currentPending.copy(
+                            type = chosenType,
                             category = cat,
+                            subCategory = subCat,
                             bankName = acc,
                             merchantOrNote = finalNote,
                             timestamp = chosenTimestamp,
@@ -643,9 +674,10 @@ fun EditCurrentBalanceDialog(
 fun TransactionApprovalPopupDialog(
     item: TransactionEntity,
     pendingCount: Int,
-    onApprove: (String, String, String, String, Long) -> Unit,
+    onApprove: (String, String, String, String, String, Long) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var selectedType by remember(item.id) { mutableStateOf(item.type) }
     var selectedCat by remember(item.id) {
         mutableStateOf(
             if (item.category in LocalCategoryCatalog.allCategories) item.category else LocalCategoryCatalog.allCategories.first()
@@ -673,8 +705,8 @@ fun TransactionApprovalPopupDialog(
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                val sign = if (item.type == "INCOME") "+" else "-"
-                val amtColor = if (item.type == "INCOME") EmeraldGreen else DangerRed
+                val sign = if (selectedType == "INCOME") "+" else "-"
+                val amtColor = if (selectedType == "INCOME") EmeraldGreen else DangerRed
                 Text("$sign₹${String.format("%,.2f", item.amount)}", color = amtColor, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold)
             }
         },
@@ -687,6 +719,23 @@ fun TransactionApprovalPopupDialog(
                     Surface(color = DarkBg, shape = RoundedCornerShape(8.dp)) {
                         Text(it, color = SlateGray, fontSize = 11.sp, modifier = Modifier.padding(8.dp))
                     }
+                }
+
+                // Quick Debit / Credit toggle
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = selectedType == "EXPENSE",
+                        onClick = { selectedType = "EXPENSE" },
+                        label = { Text("Expense (Debit)", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = selectedType == "INCOME",
+                        onClick = {
+                            selectedType = "INCOME"
+                            selectedCat = "Income / Credits"
+                        },
+                        label = { Text("Income (Credit)", fontSize = 12.sp) }
+                    )
                 }
 
                 DateTimePickerRow(
@@ -747,7 +796,7 @@ fun TransactionApprovalPopupDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onApprove(selectedCat, selectedSubCat, selectedAcc, note, txTimestamp) },
+                onClick = { onApprove(selectedType, selectedCat, selectedSubCat, selectedAcc, note, txTimestamp) },
                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black)
             ) {
                 Text("Save Transaction", fontWeight = FontWeight.Bold)
@@ -922,19 +971,102 @@ fun TransactionsScreen(
     onEditClick: (TransactionEntity) -> Unit,
     onDeleteClick: (TransactionEntity) -> Unit
 ) {
+    val context = LocalContext.current
     var selectedAccountFilter by remember { mutableStateOf("All Accounts") }
+    var selectedTimeFilter by remember { mutableStateOf(TimeFilterMode.DAILY) }
+    var selectedDateMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var selectedCategoryFilter by remember { mutableStateOf("All Categories") }
     var searchQuery by remember { mutableStateOf("") }
     var showEditBalanceModal by remember { mutableStateOf(false) }
 
+    // Compute [startMillis, endMillis] for the active time filter & selected date
+    val (rangeStart, rangeEnd, periodLabel) = remember(selectedTimeFilter, selectedDateMillis) {
+        val cal = Calendar.getInstance().apply { timeInMillis = selectedDateMillis }
+        when (selectedTimeFilter) {
+            TimeFilterMode.DAILY -> {
+                val start = (cal.clone() as Calendar).apply {
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+                val end = (cal.clone() as Calendar).apply {
+                    set(Calendar.HOUR_OF_DAY, 23)
+                    set(Calendar.MINUTE, 59)
+                    set(Calendar.SECOND, 59)
+                    set(Calendar.MILLISECOND, 999)
+                }.timeInMillis
+                val lbl = SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(start))
+                Triple(start, end, lbl)
+            }
+            TimeFilterMode.WEEKLY -> {
+                val startCal = (cal.clone() as Calendar).apply {
+                    firstDayOfWeek = Calendar.MONDAY
+                    set(Calendar.DAY_OF_WEEK, Calendar.MONDAY)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                val endCal = (startCal.clone() as Calendar).apply {
+                    add(Calendar.DAY_OF_MONTH, 6)
+                    set(Calendar.HOUR_OF_DAY, 23)
+                    set(Calendar.MINUTE, 59)
+                    set(Calendar.SECOND, 59)
+                    set(Calendar.MILLISECOND, 999)
+                }
+                val fmt = SimpleDateFormat("dd MMM", Locale.getDefault())
+                Triple(startCal.timeInMillis, endCal.timeInMillis, "${fmt.format(startCal.time)} – ${fmt.format(endCal.time)}")
+            }
+            TimeFilterMode.MONTHLY -> {
+                val startCal = (cal.clone() as Calendar).apply {
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                val endCal = (startCal.clone() as Calendar).apply {
+                    set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
+                    set(Calendar.HOUR_OF_DAY, 23)
+                    set(Calendar.MINUTE, 59)
+                    set(Calendar.SECOND, 59)
+                    set(Calendar.MILLISECOND, 999)
+                }
+                val lbl = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(startCal.time)
+                Triple(startCal.timeInMillis, endCal.timeInMillis, lbl)
+            }
+            TimeFilterMode.ALL -> {
+                Triple(0L, Long.MAX_VALUE, "All Time")
+            }
+        }
+    }
+
+    fun shiftSelectedDate(direction: Int) {
+        val cal = Calendar.getInstance().apply { timeInMillis = selectedDateMillis }
+        when (selectedTimeFilter) {
+            TimeFilterMode.DAILY -> cal.add(Calendar.DAY_OF_MONTH, direction)
+            TimeFilterMode.WEEKLY -> cal.add(Calendar.WEEK_OF_YEAR, direction)
+            TimeFilterMode.MONTHLY -> cal.add(Calendar.MONTH, direction)
+            TimeFilterMode.ALL -> Unit
+        }
+        selectedDateMillis = cal.timeInMillis
+    }
+
     val filteredTx = transactions.filter { tx ->
         val matchesAcc = selectedAccountFilter == "All Accounts" || tx.bankName == selectedAccountFilter
+        val matchesTime = selectedTimeFilter == TimeFilterMode.ALL || (tx.timestamp in rangeStart..rangeEnd)
+        val matchesCat = selectedCategoryFilter == "All Categories" || tx.category.equals(selectedCategoryFilter, ignoreCase = true)
         val matchesSearch = searchQuery.isBlank() ||
             tx.merchantOrNote.contains(searchQuery, true) ||
             tx.category.contains(searchQuery, true) ||
+            tx.subCategory.contains(searchQuery, true) ||
+            tx.bankName.contains(searchQuery, true) ||
             tx.amount.toString().contains(searchQuery)
-        matchesAcc && matchesSearch
+        matchesAcc && matchesTime && matchesCat && matchesSearch
     }
 
+    // Real-time Available Balance is always computed from ALL transactions for the selected account(s)
     val baseBalanceSum = if (selectedAccountFilter == "All Accounts") {
         BANK_ACCOUNTS_ONLY.sumOf { baseBalances[it] ?: 0.0 }
     } else if (selectedAccountFilter in BANK_ACCOUNTS_ONLY) {
@@ -943,10 +1075,22 @@ fun TransactionsScreen(
         0.0
     }
 
-    val totalIncome = filteredTx.filter { it.type == "INCOME" && !it.category.contains("Repayment", true) }.sumOf { it.amount }
-    val totalExpense = filteredTx.filter { it.type == "EXPENSE" && !it.category.contains("Repayment", true) }.sumOf { it.amount }
+    val bankTxNet = if (selectedAccountFilter == "All Accounts") {
+        val bankOnlyTx = transactions.filter { it.bankName in BANK_ACCOUNTS_ONLY }
+        bankOnlyTx.filter { it.type == "INCOME" }.sumOf { it.amount } -
+            bankOnlyTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    } else {
+        val accAllTx = transactions.filter { it.bankName == selectedAccountFilter }
+        accAllTx.filter { it.type == "INCOME" }.sumOf { it.amount } -
+            accAllTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    }
+    val liveBalance = baseBalanceSum + bankTxNet
 
-    // Calculate Today's Spend for the friendly Quick-Glance Strip
+    // Period & Category filtered totals
+    val periodIncome = filteredTx.filter { it.type == "INCOME" && !it.category.contains("Repayment", true) }.sumOf { it.amount }
+    val periodExpense = filteredTx.filter { it.type == "EXPENSE" && !it.category.contains("Repayment", true) }.sumOf { it.amount }
+
+    // Today's Spend (for quick glance regardless of filter)
     val todayStart = remember {
         Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
@@ -955,17 +1099,14 @@ fun TransactionsScreen(
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
     }
-    val todaySpend = filteredTx.filter { it.type == "EXPENSE" && it.timestamp >= todayStart }.sumOf { it.amount }
-
-    val bankTxNet = if (selectedAccountFilter == "All Accounts") {
-        val bankOnlyTx = transactions.filter { it.bankName in BANK_ACCOUNTS_ONLY }
-        bankOnlyTx.filter { it.type == "INCOME" }.sumOf { it.amount } -
-            bankOnlyTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
-    } else {
-        filteredTx.filter { it.type == "INCOME" }.sumOf { it.amount } -
-            filteredTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
-    }
-    val liveBalance = baseBalanceSum + bankTxNet
+    val todaySpend = transactions
+        .filter { tx ->
+            (selectedAccountFilter == "All Accounts" || tx.bankName == selectedAccountFilter) &&
+                tx.type == "EXPENSE" &&
+                !tx.category.contains("Repayment", true) &&
+                tx.timestamp >= todayStart
+        }
+        .sumOf { it.amount }
 
     if (showEditBalanceModal) {
         EditCurrentBalanceDialog(
@@ -1017,7 +1158,7 @@ fun TransactionsScreen(
             }
         }
 
-        // Account Filter Chips
+        // 1. Account Filter Chips (All 5 Accounts)
         item {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1033,7 +1174,7 @@ fun TransactionsScreen(
             }
         }
 
-        // Friendly Gradient Balance Card + Today's Spend Strip
+        // 2. Gradient Balance Card + Filtered Period Spend Summary
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -1075,6 +1216,19 @@ fun TransactionsScreen(
                         Text("₹${String.format("%,.2f", liveBalance)}", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.ExtraBold)
                         Spacer(modifier = Modifier.height(16.dp))
 
+                        val spendHeading = when (selectedTimeFilter) {
+                            TimeFilterMode.DAILY -> "Day Spent"
+                            TimeFilterMode.WEEKLY -> "Week Spent"
+                            TimeFilterMode.MONTHLY -> "Month Spent"
+                            TimeFilterMode.ALL -> "Total Spent"
+                        }
+                        val creditHeading = when (selectedTimeFilter) {
+                            TimeFilterMode.DAILY -> "Day Credited"
+                            TimeFilterMode.WEEKLY -> "Week Credited"
+                            TimeFilterMode.MONTHLY -> "Month Credited"
+                            TimeFilterMode.ALL -> "Total Credited"
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -1084,12 +1238,12 @@ fun TransactionsScreen(
                                 Text("₹${String.format("%,.0f", todaySpend)}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
                             Column {
-                                Text("Month Credited", color = EmeraldGreen, fontSize = 11.sp)
-                                Text("+₹${String.format("%,.0f", totalIncome)}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(creditHeading, color = EmeraldGreen, fontSize = 11.sp)
+                                Text("+₹${String.format("%,.0f", periodIncome)}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                Text("Month Spent", color = Color(0xFFF87171), fontSize = 11.sp)
-                                Text("-₹${String.format("%,.0f", totalExpense)}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(spendHeading, color = Color(0xFFF87171), fontSize = 11.sp)
+                                Text("-₹${String.format("%,.0f", periodExpense)}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
                         }
                     }
@@ -1097,7 +1251,138 @@ fun TransactionsScreen(
             }
         }
 
-        // Search Bar
+        // 3. Daily / Weekly / Monthly / All Filter + Interactive Date Navigator
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = CardBg),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TimeFilterMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = selectedTimeFilter == mode,
+                                onClick = { selectedTimeFilter = mode },
+                                label = { Text(mode.label, fontSize = 11.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (selectedTimeFilter != TimeFilterMode.ALL) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { shiftSelectedDate(-1) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Default.ChevronLeft, contentDescription = "Previous", tint = EmeraldGreen)
+                            }
+
+                            Surface(
+                                color = CardElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.clickable {
+                                    val cal = Calendar.getInstance().apply { timeInMillis = selectedDateMillis }
+                                    DatePickerDialog(
+                                        context,
+                                        { _, year, month, day ->
+                                            val picked = Calendar.getInstance().apply {
+                                                set(year, month, day, 12, 0, 0)
+                                            }
+                                            selectedDateMillis = picked.timeInMillis
+                                        },
+                                        cal.get(Calendar.YEAR),
+                                        cal.get(Calendar.MONTH),
+                                        cal.get(Calendar.DAY_OF_MONTH)
+                                    ).show()
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = EmeraldGreen, modifier = Modifier.size(16.dp))
+                                    Text(periodLabel, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { selectedDateMillis = System.currentTimeMillis() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                ) {
+                                    Text("Today", color = EmeraldGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { shiftSelectedDate(1) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.ChevronRight, contentDescription = "Next", tint = EmeraldGreen)
+                                }
+                            }
+                        }
+
+                        // Highlight bar showing exact Spend & Credits for the chosen Date / Week / Month
+                        Surface(
+                            color = DarkBg,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Spent ($periodLabel): ₹${String.format("%,.2f", periodExpense)}",
+                                    color = Color(0xFFF87171),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "+₹${String.format("%,.0f", periodIncome)}",
+                                    color = EmeraldGreen,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Category Filter Chips
+        item {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                (listOf("All Categories") + LocalCategoryCatalog.allCategories).forEach { cat ->
+                    FilterChip(
+                        selected = selectedCategoryFilter == cat,
+                        onClick = { selectedCategoryFilter = cat },
+                        label = { Text(cat, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+
+        // 5. Search Bar
         item {
             OutlinedTextField(
                 value = searchQuery,
@@ -1123,7 +1408,8 @@ fun TransactionsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Recent Activity", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                val heading = if (selectedTimeFilter == TimeFilterMode.ALL) "All Activity" else "Activity • $periodLabel"
+                Text(heading, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Text("${filteredTx.size} transactions", color = SlateGray, fontSize = 12.sp)
             }
         }
@@ -1141,9 +1427,9 @@ fun TransactionsScreen(
                     ) {
                         Icon(Icons.Default.ReceiptLong, contentDescription = null, tint = EmeraldGreen, modifier = Modifier.size(40.dp))
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("No Transactions Yet", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("No Transactions Found", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         Text(
-                            "Tap '+' below or add the Money Manager Quick-Add Widget to your Nothing Phone home screen!",
+                            "No records match your selected date, account, or category filter.",
                             color = SlateGray,
                             fontSize = 12.sp
                         )
@@ -1348,13 +1634,9 @@ fun BudgetScreen(
     onUpdateBalance: (String, Double) -> Unit,
     vm: MainViewModel
 ) {
-    var showRepayDialog by remember { mutableStateOf(false) }
+    var repayCreditCardName by remember { mutableStateOf<String?>(null) }
     var editingBudgetItem by remember { mutableStateOf<BudgetEntity?>(null) }
     var editingBalanceForAccount by remember { mutableStateOf<String?>(null) }
-
-    val ccSpent = transactions.filter { it.bankName == "Credit Card xx1009" && it.type == "EXPENSE" }.sumOf { it.amount }
-    val ccRepaid = transactions.filter { it.bankName == "Credit Card xx1009" && it.type == "INCOME" }.sumOf { it.amount }
-    val ccOutstanding = (ccSpent - ccRepaid).coerceAtLeast(0.0)
 
     editingBalanceForAccount?.let { accName ->
         EditCurrentBalanceDialog(
@@ -1375,28 +1657,34 @@ fun BudgetScreen(
             Text("Tap 'Bal ✎' to set your current bank balance, or tap any limit to edit", color = SlateGray, fontSize = 12.sp)
         }
 
-        item {
+        items(CREDIT_CARDS_ONLY) { cardName ->
+            val cardSpent = transactions.filter { it.bankName == cardName && it.type == "EXPENSE" }.sumOf { it.amount }
+            val cardRepaid = transactions.filter { it.bankName == cardName && it.type == "INCOME" }.sumOf { it.amount }
+            val cardOutstanding = (cardSpent - cardRepaid).coerceAtLeast(0.0)
+            val cardBg = if (cardName.contains("3008")) Color(0xFF1E2235) else Color(0xFF2E1A29)
+            val cardAccent = if (cardName.contains("3008")) Color(0xFF38BDF8) else Color(0xFFF472B6)
+
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF2E1A29)),
+                colors = CardDefaults.cardColors(containerColor = cardBg),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Credit Card xx1009", color = Color(0xFFF472B6), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        Text("Total Spent: ₹${String.format("%,.2f", ccSpent)}", color = SlateGray, fontSize = 12.sp)
+                        Text(cardName, color = cardAccent, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("Total Spent: ₹${String.format("%,.2f", cardSpent)}", color = SlateGray, fontSize = 12.sp)
                     }
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text("Outstanding Due: ₹${String.format("%,.2f", ccOutstanding)}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("Outstanding Due: ₹${String.format("%,.2f", cardOutstanding)}", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
                     Spacer(modifier = Modifier.height(12.dp))
                     Button(
-                        onClick = { showRepayDialog = true },
+                        onClick = { repayCreditCardName = cardName },
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Pay Credit Card Bill (From Bank A/c)", fontWeight = FontWeight.Bold)
+                        Text("Pay $cardName Bill", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1530,14 +1818,18 @@ fun BudgetScreen(
         )
     }
 
-    if (showRepayDialog) {
-        var repayAmount by remember { mutableStateOf(if (ccOutstanding > 0) ccOutstanding.toString() else "") }
-        var fromAccount by remember { mutableStateOf(BANK_ACCOUNTS_ONLY.first()) }
+    repayCreditCardName?.let { activeCard ->
+        val cardSpent = transactions.filter { it.bankName == activeCard && it.type == "EXPENSE" }.sumOf { it.amount }
+        val cardRepaid = transactions.filter { it.bankName == activeCard && it.type == "INCOME" }.sumOf { it.amount }
+        val cardOutstanding = (cardSpent - cardRepaid).coerceAtLeast(0.0)
+
+        var repayAmount by remember(activeCard) { mutableStateOf(if (cardOutstanding > 0) cardOutstanding.toString() else "") }
+        var fromAccount by remember(activeCard) { mutableStateOf(BANK_ACCOUNTS_ONLY.first()) }
 
         AlertDialog(
-            onDismissRequest = { showRepayDialog = false },
+            onDismissRequest = { repayCreditCardName = null },
             containerColor = CardBg,
-            title = { Text("Credit Card xx1009 Repayment", color = Color.White, fontWeight = FontWeight.Bold) },
+            title = { Text("$activeCard Repayment", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Select which bank account you are paying from:", color = SlateGray, fontSize = 13.sp)
@@ -1565,8 +1857,8 @@ fun BudgetScreen(
                     onClick = {
                         val amt = LocalMathEvaluator.evaluate(repayAmount) ?: 0.0
                         if (amt > 0) {
-                            vm.recordCreditCardRepayment(amt, fromAccount)
-                            showRepayDialog = false
+                            vm.recordCreditCardRepayment(amt, fromAccount, activeCard)
+                            repayCreditCardName = null
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black)
@@ -1575,7 +1867,7 @@ fun BudgetScreen(
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { showRepayDialog = false }) {
+                OutlinedButton(onClick = { repayCreditCardName = null }) {
                     Text("Cancel", color = SlateGray)
                 }
             }
@@ -1590,15 +1882,33 @@ fun SettingsScreen(
     onClearAll: () -> Unit
 ) {
     val context = LocalContext.current
+    val settingsPrefs = remember { context.getSharedPreferences("money_manager_settings", Context.MODE_PRIVATE) }
+    var autoApproveSms by remember { mutableStateOf(settingsPrefs.getBoolean("auto_approve_sms", false)) }
+
+    val csvImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            vm.importCsvFromUri(it) { imported, skipped ->
+                val msg = if (skipped > 0) {
+                    "Imported $imported transactions ($skipped duplicates skipped)"
+                } else {
+                    "Imported $imported transactions from CSV backup"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     val userSampleMessages = listOf(
         "SB A/c *0007 Credited for Rs:8000.00",
-        "Union Bank of India A/c*0007 Dr Rs5926.00",
-        "Union Bank of India A/c *0007 Debited Rs:335.00 on 30-10-2026 to Swiggy",
+        "Union Bank of India A/c*0007 Dr Rs100.00 on 01-12-26 17:50 by MB 633571154657 Fv.MODAL, Bal Rs116.15",
         "ICICI Bank Acct XX002 debited for Rs 9445.00 on 30-Oct-26",
-        "Dear Customer, Acct XX002 is credited with Rs 450.00 on 25-Oct-26 from",
-        "Rs. 3,015.85 spent on your credit card xx1009 at Amazon",
-        "Rs. 18,000 received in slice A/c xx9448 on 20-Oct-26 from",
-        "Rs. 3,740 sent from a/c xx9448 on 22-Oct-26 to Zomato"
+        "Dear Customer, Acct XX002 is credited with Rs 450.00 on 25-Oct-26 from UPI",
+        "Rs. 1,250.00 spent on your ICICI Bank Credit Card XX3008 at Amazon",
+        "Rs. 3,015.85 spent on your credit card xx1009 at Flipkart",
+        "Rs. 18,000 received in slice A/c xx9448 on 20-Oct-26",
+        "Rs.100 wallet cash credited! Enjoy additonal Flat 10% off +10% Cashback* on fresh Meats and Seafood."
     )
     var sampleSms by remember { mutableStateOf(userSampleMessages[0]) }
 
@@ -1610,15 +1920,20 @@ fun SettingsScreen(
             Text("Settings & Tools", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
 
+        // 1. Notification Access + Auto-Approve vs Approve/Dismiss Mode
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CardBg),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("1. Enable Auto-Detection on Nothing Phone", color = EmeraldGreen, fontWeight = FontWeight.Bold)
-                    Text("Allow Notification Access so incoming Bank & UPI messages trigger the Pop-Up automatically:", color = SlateGray, fontSize = 12.sp)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("1. Bank SMS & Notification Auto-Detection (5 Accounts)", color = EmeraldGreen, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Tracked accounts: Union Bank *0007, ICICI Bank XX002, Slice xx9448, Credit Card xx1009, ICICI Credit Card xx3008. Promotional/wallet cash alerts are blocked automatically.",
+                        color = SlateGray,
+                        fontSize = 12.sp
+                    )
                     Button(
                         onClick = {
                             context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -1628,10 +1943,37 @@ fun SettingsScreen(
                     ) {
                         Text("Open Notification Access Settings", fontWeight = FontWeight.Bold)
                     }
+
+                    HorizontalDivider(color = CardElevated)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Automatic Save Mode", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                if (autoApproveSms) "ON: Verified bank alerts save automatically."
+                                else "OFF: Show Approve / Dismiss pop-up before saving.",
+                                color = SlateGray,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = autoApproveSms,
+                            onCheckedChange = { enabled ->
+                                autoApproveSms = enabled
+                                settingsPrefs.edit().putBoolean("auto_approve_sms", enabled).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = EmeraldGreen)
+                        )
+                    }
                 }
             }
         }
 
+        // 2. CSV Backup (Export & Import) + Wipe Data
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -1639,13 +1981,20 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("2. Export Statement or Clear Data", color = EmeraldGreen, fontWeight = FontWeight.Bold)
+                    Text("2. CSV Backup (Export / Import) & Data", color = EmeraldGreen, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Export your transactions as CSV or import a previous CSV backup (duplicates are skipped automatically).",
+                        color = SlateGray,
+                        fontSize = 12.sp
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         Button(
                             onClick = {
-                                val csvHeader = "Date_Time,Account,Type,Category,Mode,Amount,Note\n"
-                                val csvRows = transactions.joinToString("\n") {
-                                    "${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))},${it.bankName},${it.type},${it.category},${it.paymentMode},${it.amount},\"${it.merchantOrNote}\""
+                                val csvHeader = "Date_Time,Account,Type,Category,Mode,Amount,Note
+"
+                                val csvRows = transactions.joinToString("
+") {
+                                    "${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it.timestamp))},${it.bankName},${it.type},${it.category},${it.paymentMode},${it.amount},"${it.merchantOrNote.replace(""", """")}""
                                 }
                                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/csv"
@@ -1660,17 +2009,28 @@ fun SettingsScreen(
                             Text("Export CSV", fontWeight = FontWeight.Bold)
                         }
 
-                        OutlinedButton(
-                            onClick = onClearAll,
+                        Button(
+                            onClick = {
+                                csvImportLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "application/csv", "text/plain", "*/*"))
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Wipe All Data", color = DangerRed, fontWeight = FontWeight.Bold)
+                            Text("Import CSV", fontWeight = FontWeight.Bold)
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onClearAll,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Wipe All Data", color = DangerRed, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
 
+        // 3. Test Bank Messages & Spam Filter
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -1678,7 +2038,7 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("3. Test Your Bank Messages", color = EmeraldGreen, fontWeight = FontWeight.Bold)
+                    Text("3. Test Bank Messages & Spam Filter", color = EmeraldGreen, fontWeight = FontWeight.Bold)
                     userSampleMessages.forEach { msg ->
                         Surface(
                             color = DarkBg,
@@ -1698,11 +2058,15 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Button(
-                        onClick = { vm.simulateBankSms(sampleSms) },
+                        onClick = {
+                            vm.simulateBankSms(sampleSms) { feedback ->
+                                Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldGreen, contentColor = Color.Black),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Trigger Pop-Up & Notification Now", fontWeight = FontWeight.Bold)
+                        Text("Test Parser Now", fontWeight = FontWeight.Bold)
                     }
                 }
             }
